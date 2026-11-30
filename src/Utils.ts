@@ -147,6 +147,11 @@ const qqImageCache = new Map<string, string>();
 
 const qqImageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 
+function isQQImageQuotaExceeded(error: unknown): boolean {
+  const data = (error as any)?.response?.data;
+  return data?.code === 40035007 || data?.err_code === 40035007;
+}
+
 /**
  * @description 根据文件头识别图片真实格式，避免存储文件扩展名与实际内容不一致。
  * @param buffer 图片数据。
@@ -248,13 +253,50 @@ async function getImageSizeFromUrl(session: Session, url: string, logger: Logger
 }
 
 /**
+ * @description 删除当前机器人上传时间最早的一张 Markdown 图片，释放数量配额。
+ * @param session 当前会话。
+ * @param logger 日志记录器实例。
+ * @returns 是否成功删除一张图片。
+ */
+async function deleteOldestQQImage(session: Session, logger: Logger): Promise<boolean> {
+  const bot = session.bot as any;
+  const request = bot.internal.http();
+  let cursor = '';
+  let oldest: { image_id: string; url?: string; file_name?: string; created_at: number } | null = null;
+  do {
+    const response = await request('/v2/media-images', {
+      method: 'GET',
+      params: cursor ? { cursor } : {},
+    });
+    const data = response?.data ?? response;
+    const images = Array.isArray(data?.images) ? data.images : [];
+    for (const image of images) {
+      if (!oldest || Number(image.created_at) < Number(oldest.created_at)) oldest = image;
+    }
+    cursor = data?.next_cursor || '';
+  } while (cursor);
+
+  const target = oldest;
+  if (!target?.image_id) return false;
+  await request(`/v2/media-images/${encodeURIComponent(target.image_id)}/delete`, { method: 'DELETE' });
+  if (target.url) {
+    for (const [key, url] of qqImageCache) {
+      if (key.startsWith(`${bot.selfId}:`) && url === target.url) qqImageCache.delete(key);
+    }
+  }
+  logger.warn(`QQ Markdown 图片素材已满，已删除最旧素材 ${target.image_id}（${target.file_name || '未知文件名'}）并重试上传`);
+  return true;
+}
+
+/**
  * @description 将图片上传到 QQ 官方机器人素材库，获得可在 Markdown 中引用的链接。
  * @param session 当前会话。
  * @param buffer 图片数据。
  * @param fileName 文件名。
+ * @param logger 日志记录器实例。
  * @returns Markdown 引用链接，失败时返回 null。
  */
-async function uploadQQImage(session: Session, buffer: Buffer, fileName: string): Promise<string | null> {
+async function uploadQQImage(session: Session, buffer: Buffer, fileName: string, logger: Logger): Promise<string | null> {
   if (buffer.length > 10 * 1024 * 1024) return null;
   const detected = detectImageType(buffer);
   const contentType = detected?.mime ?? qqImageTypes[path.extname(fileName).toLowerCase()];
@@ -267,22 +309,36 @@ async function uploadQQImage(session: Session, buffer: Buffer, fileName: string)
   const request = bot.internal.http();
   const md5 = crypto.createHash('md5').update(buffer).digest('hex');
   const sha1 = crypto.createHash('sha1').update(buffer).digest('hex');
-  const preparedResponse = await request('/v2/media-images/prepare', {
-    method: 'POST',
-    data: { file_name: uploadName, file_size: buffer.length, content_type: contentType, md5, sha1 },
-  });
-  // bot.internal.http() 返回的是 HTTP 客户端，调用后得到 Response，业务字段在 data 中
-  const prepared = preparedResponse?.data ?? preparedResponse;
-  await bot.ctx.http.put(prepared.presigned_url, buffer, { headers: { 'Content-Type': contentType } });
-  const completedResponse = await request('/v2/media-images/complete', {
-    method: 'POST',
-    data: { upload_id: prepared.upload_id, md5 },
-  });
-  const completed = completedResponse?.data ?? completedResponse;
-  const mediaUrl = completed?.url;
-  if (!mediaUrl) return null;
-  qqImageCache.set(cacheKey, mediaUrl);
-  return mediaUrl;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const preparedResponse = await request('/v2/media-images/prepare', {
+        method: 'POST',
+        data: { file_name: uploadName, file_size: buffer.length, content_type: contentType, md5, sha1 },
+      });
+      // bot.internal.http() 返回的是 HTTP 客户端，调用后得到 Response，业务字段在 data 中
+      const prepared = preparedResponse?.data ?? preparedResponse;
+      await bot.ctx.http.put(prepared.presigned_url, buffer, { headers: { 'Content-Type': contentType } });
+      const completedResponse = await request('/v2/media-images/complete', {
+        method: 'POST',
+        data: { upload_id: prepared.upload_id, md5 },
+      });
+      const completed = completedResponse?.data ?? completedResponse;
+      const mediaUrl = completed?.url;
+      if (!mediaUrl) return null;
+      qqImageCache.set(cacheKey, mediaUrl);
+      return mediaUrl;
+    } catch (error) {
+      if (attempt > 0 || !isQQImageQuotaExceeded(error)) throw error;
+      try {
+        if (await deleteOldestQQImage(session, logger)) continue;
+      } catch (cleanupError) {
+        logger.warn('删除最旧 QQ Markdown 图片素材失败:', cleanupError);
+      }
+      throw error;
+    }
+  }
+  return null;
 }
 
 /**
@@ -324,9 +380,11 @@ async function buildQQCaveMarkdown(cave: CaveObject, config: Config, fileManager
         url = new URL(fileName, base).href;
       } else if (buffer) {
         try {
-          url = await uploadQQImage(session, buffer, fileName);
+          url = await uploadQQImage(session, buffer, fileName, logger);
           if (!url) logger.warn(`上传图片 ${fileName} 到 QQ 素材库失败（格式不支持或超过 10MB）`);
         } catch (error) {
+          // 自动清理和重试仍失败时改用普通富媒体消息，避免图片被替换为占位文本
+          if (isQQImageQuotaExceeded(error)) throw error;
           logger.warn(`上传图片 ${fileName} 到 QQ 素材库失败:`, error);
         }
       }
@@ -412,7 +470,11 @@ export async function sendCave(session: Session, cave: CaveObject, config: Confi
       await sendQQCaveMarkdown(session, content);
       return;
     } catch (error) {
-      logger.warn(`以 QQ Markdown 发送回声洞（${cave.id}）失败，回退到普通消息:`, error);
+      if (isQQImageQuotaExceeded(error)) {
+        logger.warn(`QQ Markdown 图片素材自动清理后仍不可用，回声洞（${cave.id}）回退到普通消息`);
+      } else {
+        logger.warn(`以 QQ Markdown 发送回声洞（${cave.id}）失败，回退到普通消息:`, error);
+      }
     }
   }
   const messages = await buildCaveMessage(cave, config, fileManager, logger, session.platform, prefix);
